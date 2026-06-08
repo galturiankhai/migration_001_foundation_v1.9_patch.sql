@@ -1,0 +1,359 @@
+```sql
+-- migration_001_foundation_v1.9_patch.sql
+-- SILMARIL Override Manager Dependencies Patch
+-- Owner: Galt Uriankhai, Flamberge Intelligence Pte Ltd
+-- Classification: TRADE SECRET
+-- Created: June 2026
+-- Version: 1.9
+--
+-- PREREQUISITES:
+-- All previous migrations must have run successfully.
+-- v1.0 through v1.8 approved.
+--
+-- CONTENTS:
+-- 1. override_source_enum created (19 total ENUMs)
+-- 2. active_overrides table
+-- 3. override_log table
+-- 4. Override Manager system_configuration additions
+--
+-- ENUM ATOMICITY NOTE:
+-- CREATE TYPE runs outside the main transaction
+-- block. This is intentional. If the main
+-- transaction fails after ENUM creation succeeds,
+-- the ENUM remains committed. This is safe —
+-- unused ENUMs cause no harm.
+-- The DO...EXCEPTION guard makes creation
+-- idempotent on retry.
+-- ENUM cannot be rolled back via rollback block.
+-- If full ENUM rollback needed, DROP TYPE manually
+-- after removing all dependencies.
+-- ==============================================
+
+-- ==============================================
+-- ENUM CREATION
+-- Must run outside transaction block
+-- ==============================================
+
+DO $$ BEGIN
+    CREATE TYPE override_source_enum AS ENUM (
+        'MANUAL',
+        'CACHED'
+    );
+EXCEPTION WHEN duplicate_object THEN NULL;
+END $$;
+
+-- ==============================================
+-- BEGIN MAIN TRANSACTION
+-- ==============================================
+
+BEGIN;
+
+-- ==============================================
+-- STEP 1: active_overrides
+-- Stores manually created override values only
+-- MANUAL overrides written here — human-created
+-- Retired rows retained as audit history
+-- BIGSERIAL correct — append table with history
+-- One active override per source enforced via
+-- partial unique index on (source_id)
+-- WHERE retired = FALSE
+-- ==============================================
+
+CREATE TABLE active_overrides (
+    id                      BIGSERIAL PRIMARY KEY,
+    source_id               VARCHAR(100) NOT NULL,
+    model_id                VARCHAR(50) NOT NULL,
+    override_value          NUMERIC NOT NULL,
+    set_by                  VARCHAR(100) NOT NULL,
+    set_at                  TIMESTAMPTZ NOT NULL
+                            DEFAULT NOW(),
+    expires_at              TIMESTAMPTZ,
+    retired                 BOOLEAN NOT NULL
+                            DEFAULT FALSE,
+    retired_at              TIMESTAMPTZ,
+    retired_by              VARCHAR(50),
+    retirement_reason       TEXT
+);
+
+-- One active override per source
+-- Partial unique index — correct PostgreSQL syntax
+CREATE UNIQUE INDEX idx_active_overrides_one_per_source
+ON active_overrides (source_id)
+WHERE retired = FALSE;
+
+CREATE INDEX idx_active_overrides_source
+ON active_overrides (source_id, retired);
+
+-- ==============================================
+-- STEP 2: override_log
+-- Records every override application per cycle
+-- override_source: MANUAL or CACHED (STALE_SOURCE)
+-- active_override_id: FK to active_overrides
+--   NULL when override_source = CACHED
+--   (STALE_SOURCE path — no active_overrides row)
+-- override_age_days: integer day truncation
+--   (floor division of set_at to NOW())
+--   Same method used for tier calculation
+--   and log record — always consistent
+-- ==============================================
+
+CREATE TABLE override_log (
+    id                      BIGSERIAL PRIMARY KEY,
+    source_id               VARCHAR(100) NOT NULL,
+    model_id                VARCHAR(50) NOT NULL,
+    cycle_id                BIGINT NOT NULL,
+    active_override_id      BIGINT
+                            REFERENCES
+                            active_overrides(id),
+    -- NULL when override_source = CACHED
+    override_value          NUMERIC NOT NULL,
+    override_age_days       INTEGER NOT NULL,
+    confidence_reason       confidence_reason_enum
+                            NOT NULL,
+    confidence_score        NUMERIC(4,3) NOT NULL,
+    override_source         override_source_enum
+                            NOT NULL,
+    created_at              TIMESTAMPTZ NOT NULL
+                            DEFAULT NOW()
+);
+
+CREATE INDEX idx_override_log_source
+ON override_log (source_id, created_at DESC);
+
+CREATE INDEX idx_override_log_cycle
+ON override_log (cycle_id);
+
+CREATE INDEX idx_override_log_active_override
+ON override_log (active_override_id)
+WHERE active_override_id IS NOT NULL;
+
+-- ==============================================
+-- STEP 3: system_configuration additions
+-- All six Override Manager parameters
+-- All PROVISIONAL — calibrate from live operation
+-- Individual ALTER TABLE per column for
+-- compatibility across all PostgreSQL versions
+-- ==============================================
+
+-- Override age tier thresholds
+ALTER TABLE system_configuration
+ADD COLUMN override_7d_threshold_days
+    INTEGER NOT NULL DEFAULT 7;
+-- override_age_days < 7 → OVERRIDE_7D
+-- PROVISIONAL
+
+ALTER TABLE system_configuration
+ADD COLUMN override_30d_threshold_days
+    INTEGER NOT NULL DEFAULT 30;
+-- override_age_days < 30 → OVERRIDE_30D
+-- override_age_days >= 30 → OVERRIDE_EXPIRED
+-- PROVISIONAL
+
+-- Override confidence scores per tier
+-- Boundary assignment (strict inequalities):
+--   age < 7  → OVERRIDE_7D
+--   7 <= age < 30 → OVERRIDE_30D
+--   age >= 30 → OVERRIDE_EXPIRED
+--   no override → STALE_SOURCE
+ALTER TABLE system_configuration
+ADD COLUMN override_7d_confidence
+    NUMERIC(4,3) NOT NULL DEFAULT 0.85;
+-- PROVISIONAL
+
+ALTER TABLE system_configuration
+ADD COLUMN override_30d_confidence
+    NUMERIC(4,3) NOT NULL DEFAULT 0.70;
+-- PROVISIONAL
+
+ALTER TABLE system_configuration
+ADD COLUMN override_expired_confidence
+    NUMERIC(4,3) NOT NULL DEFAULT 0.55;
+-- PROVISIONAL
+
+ALTER TABLE system_configuration
+ADD COLUMN stale_source_confidence
+    NUMERIC(4,3) NOT NULL DEFAULT 0.45;
+-- PROVISIONAL
+
+COMMIT;
+
+-- ==============================================
+-- POST-MIGRATION VERIFICATION
+-- ==============================================
+
+-- Verify override_source_enum created
+SELECT typname FROM pg_type
+WHERE typname = 'override_source_enum';
+-- Expected: 1 row
+
+-- Verify total ENUMs in public schema
+SELECT COUNT(*) FROM pg_type t
+JOIN pg_namespace n ON t.typnamespace = n.oid
+WHERE t.typname LIKE '%_enum'
+AND n.nspname = 'public';
+-- Expected: 19
+
+-- Verify active_overrides created
+SELECT tablename FROM pg_tables
+WHERE tablename = 'active_overrides';
+-- Expected: 1 row
+
+-- Verify override_log created
+SELECT tablename FROM pg_tables
+WHERE tablename = 'override_log';
+-- Expected: 1 row
+
+-- Verify total tables
+SELECT COUNT(*) FROM pg_tables
+WHERE schemaname = 'public';
+-- Expected: 25
+
+-- Verify partial unique index on active_overrides
+SELECT indexname FROM pg_indexes
+WHERE tablename = 'active_overrides'
+AND indexname = 'idx_active_overrides_one_per_source';
+-- Expected: 1 row
+
+-- Verify all indexes on both tables
+SELECT indexname FROM pg_indexes
+WHERE tablename IN ('active_overrides', 'override_log');
+-- Expected: 5 rows
+-- idx_active_overrides_one_per_source (partial)
+-- idx_active_overrides_source
+-- idx_override_log_source
+-- idx_override_log_cycle
+-- idx_override_log_active_override (partial)
+
+-- Verify system_configuration additions
+SELECT column_name
+FROM information_schema.columns
+WHERE table_name = 'system_configuration'
+AND column_name IN (
+    'override_7d_threshold_days',
+    'override_30d_threshold_days',
+    'override_7d_confidence',
+    'override_30d_confidence',
+    'override_expired_confidence',
+    'stale_source_confidence'
+);
+-- Expected: 6 rows
+
+-- Test partial unique index enforces one
+-- active override per source
+INSERT INTO active_overrides (
+    source_id, model_id, override_value, set_by
+) VALUES ('TEST_SOURCE', 'TEST_MODEL', 42.5, 'test');
+-- Expected: success
+
+-- Second active override for same source
+-- must fail
+INSERT INTO active_overrides (
+    source_id, model_id, override_value, set_by
+) VALUES ('TEST_SOURCE', 'TEST_MODEL', 43.0, 'test');
+-- Expected: ERROR unique constraint violation
+
+-- Retiring first override allows second
+UPDATE active_overrides
+SET retired = TRUE,
+    retired_at = NOW(),
+    retired_by = 'test',
+    retirement_reason = 'test retirement'
+WHERE source_id = 'TEST_SOURCE'
+AND retired = FALSE;
+
+-- Now second insert must succeed
+INSERT INTO active_overrides (
+    source_id, model_id, override_value, set_by
+) VALUES ('TEST_SOURCE', 'TEST_MODEL', 43.0, 'test');
+-- Expected: success
+
+-- Verify two rows exist (one retired, one active)
+SELECT COUNT(*) FROM active_overrides
+WHERE source_id = 'TEST_SOURCE';
+-- Expected: 2
+
+SELECT COUNT(*) FROM active_overrides
+WHERE source_id = 'TEST_SOURCE'
+AND retired = FALSE;
+-- Expected: 1
+
+-- Test override_log NULL active_override_id
+-- allowed (STALE_SOURCE path)
+INSERT INTO override_log (
+    source_id, model_id, cycle_id,
+    active_override_id, override_value,
+    override_age_days, confidence_reason,
+    confidence_score, override_source
+) VALUES (
+    'TEST_SOURCE', 'TEST_MODEL', 1,
+    NULL, 42.5, 0,
+    'STALE_SOURCE', 0.45, 'CACHED'
+);
+-- Expected: success
+
+-- Clean up
+DELETE FROM override_log
+WHERE source_id = 'TEST_SOURCE';
+DELETE FROM active_overrides
+WHERE source_id = 'TEST_SOURCE';
+
+-- ==============================================
+-- ROLLBACK BLOCK
+-- ENUM creation cannot be rolled back here.
+-- See ENUM ATOMICITY NOTE at top of file.
+-- ==============================================
+
+-- DROP INDEX IF EXISTS
+--     idx_override_log_active_override;
+-- DROP INDEX IF EXISTS idx_override_log_cycle;
+-- DROP INDEX IF EXISTS idx_override_log_source;
+-- DROP TABLE IF EXISTS override_log;
+
+-- DROP INDEX IF EXISTS idx_active_overrides_source;
+-- DROP INDEX IF EXISTS
+--     idx_active_overrides_one_per_source;
+-- DROP TABLE IF EXISTS active_overrides;
+
+-- ALTER TABLE system_configuration
+-- DROP COLUMN IF EXISTS override_7d_threshold_days;
+-- ALTER TABLE system_configuration
+-- DROP COLUMN IF EXISTS override_30d_threshold_days;
+-- ALTER TABLE system_configuration
+-- DROP COLUMN IF EXISTS override_7d_confidence;
+-- ALTER TABLE system_configuration
+-- DROP COLUMN IF EXISTS override_30d_confidence;
+-- ALTER TABLE system_configuration
+-- DROP COLUMN IF EXISTS override_expired_confidence;
+-- ALTER TABLE system_configuration
+-- DROP COLUMN IF EXISTS stale_source_confidence;
+```
+
+---
+
+**Complete architecture state after v1.9:**
+
+```
+Migrations:
+  v1.0 through v1.8:    APPROVED
+  v1.9:                 APPROVED
+
+ENUMs:    19
+Tables:   25
+Engines:  17
+
+Finalized whitepapers:
+  X-Engine                     FINALIZED
+  Y-Engine                     FINALIZED
+  Z-Engine                     FINALIZED
+  Archive Layer                FINALIZED
+  Backfill Engine              FINALIZED
+  Accuracy Engine              FINALIZED
+  Override Manager             FINALIZED
+
+Cross-document obligation:
+  X-Engine spec requires update
+  to document individual sub-factor
+  unscored handling in failure modes
+  corresponding to Override Manager
+  Section 7 null signal return
+```
